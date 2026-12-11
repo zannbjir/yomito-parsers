@@ -1,15 +1,25 @@
 package org.koitharu.kotatsu.parsers.site.mangareader.id
 
-import org.koitharu.kotatsu.parsers.Broken
 import org.koitharu.kotatsu.parsers.MangaLoaderContext
 import org.koitharu.kotatsu.parsers.MangaSourceParser
+import org.koitharu.kotatsu.parsers.model.MangaListFilterCapabilities
 import org.koitharu.kotatsu.parsers.model.MangaParserSource
 import org.koitharu.kotatsu.parsers.site.mangareader.MangaReaderParser
-import java.util.*
+import java.util.Locale
 
-@Broken("maintenance for an unspecified time")
 @MangaSourceParser("MANHWALIST", "ManhwaList", "id")
-internal class ManhwalistParser(context: MangaLoaderContext) :
-	MangaReaderParser(context, MangaParserSource.MANHWALIST, "manhwalist.xyz", pageSize = 24, searchPageSize = 10) {
+internal class ManhwaList(context: MangaLoaderContext) :
+	MangaReaderParser(
+		context,
+		MangaParserSource.MANHWALIST,
+		"manhwalist02.asia",
+		pageSize = 30,
+		searchPageSize = 10,
+	) {
 	override val sourceLocale: Locale = Locale.ENGLISH
+	override val listUrl = "/manga"
+	override val filterCapabilities: MangaListFilterCapabilities
+		get() = super.filterCapabilities.copy(
+			isTagsExclusionSupported = false,
+		)
 }

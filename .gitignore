@@ -98,3 +98,7 @@ local.properties
 /.idea/copilot.data.migration.edit.xml
 /.gradle-user-home
 /.claude
+hs_err_pid*.log
+replay_pid*.log
+.aider*
+.superpowers/

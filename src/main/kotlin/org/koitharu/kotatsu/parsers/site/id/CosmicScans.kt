@@ -3,7 +3,6 @@ package org.koitharu.kotatsu.parsers.site.id
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import org.json.JSONObject
-import org.jsoup.Jsoup
 import org.koitharu.kotatsu.parsers.MangaLoaderContext
 import org.koitharu.kotatsu.parsers.MangaSourceParser
 import org.koitharu.kotatsu.parsers.config.ConfigKey
@@ -18,16 +17,12 @@ import java.util.Locale
 import java.util.TimeZone
 import java.util.concurrent.ConcurrentHashMap
 
-/**
- * The site used to be a MangaReader/Themesia install scraped as HTML — `/manga`
- * is a 404 now and none of those selectors survive. Everything comes from a
- * JSON API instead, which paginates by opaque cursor rather than page number.
- */
+
 @MangaSourceParser("COSMIC_SCANS", "CosmicScans.id", "id")
 internal class CosmicScans(context: MangaLoaderContext) :
 	PagedMangaParser(context, MangaParserSource.COSMIC_SCANS, pageSize = 24) {
 
-	override val configKeyDomain = ConfigKey.Domain("02.cosmicscans.to", "01.cosmicscans.to")
+	override val configKeyDomain = ConfigKey.Domain("02.cosmicscans.to", "04.cosmicscans.to", "03.cosmicscans.to")
 
 	private val apiUrl = "https://cdncid.csmcscns.id/v1/manga"
 
@@ -110,7 +105,7 @@ internal class CosmicScans(context: MangaLoaderContext) :
 			SortOrder.ALPHABETICAL_DESC -> "za"
 			else -> "update"
 		}
-		// The cursor for a follow-up page is only known once the page before it
+		// The cursor for a follow-on page is only known once the page before it
 		// has been read; without it there is nothing sensible left to request.
 		var cursor = if (page > 1) cursors["$orderBy:$page"] ?: return emptyList() else null
 
@@ -240,15 +235,18 @@ internal class CosmicScans(context: MangaLoaderContext) :
 		if (data.getStringOrNull("redirect_link") != null) {
 			return emptyList()
 		}
-		// Each entry is a small HTML snippet wrapping a single <img>.
+		// `data.chapters` is a JSON array of *plain image URL strings* (e.g.
+		// "https://cdncid.csmcscns.id/v1/manga/img/trap/0"), and `pageCount`
+		// matches its length. An earlier version of the api wrapped each URL
+		// in a tiny `<img>` html fragment and this code parsed it with Jsoup —
+		// that fragment is gone now, so Jsoup found no <img> and *every* page
+		// was dropped, leaving the reader with an empty page list (chapters
+		// opened but no images loaded). The image endpoint answers image/jpeg
+		// with no Origin/Referer required, so the URLs can be handed to the
+		// loader verbatim.
 		val pages = data.optJSONArray("chapters") ?: return emptyList()
 		return (0 until pages.length()).mapNotNull { i ->
-			val html = pages.optString(i).nullIfEmpty() ?: return@mapNotNull null
-			val url = Jsoup.parseBodyFragment(html).selectFirst("img")
-				?.attr("src")
-				?.trim()
-				?.nullIfEmpty()
-				?: return@mapNotNull null
+			val url = pages.optString(i).trim().nullIfEmpty() ?: return@mapNotNull null
 			MangaPage(
 				id = generateUid(url),
 				url = url,
