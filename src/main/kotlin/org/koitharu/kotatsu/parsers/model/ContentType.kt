@@ -33,4 +33,10 @@ public enum class ContentType {
 	ARTIST_CG,
 	GAME_CG,
 	OTHER,
+
+	/**
+	 * A text source: books. Chapters are text, not images, and are delivered exactly as for [NOVEL]: one page whose
+	 * `url` is the chapter's own url, and a `data:text/html;charset=utf-8;base64,...` url from `getPageUrl`.
+	 */
+	BOOK,
 }
