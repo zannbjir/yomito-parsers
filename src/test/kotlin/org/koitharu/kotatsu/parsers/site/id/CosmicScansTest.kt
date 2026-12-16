@@ -6,6 +6,7 @@ import okhttp3.HttpUrl
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
+import okhttp3.Request
 import okhttp3.Response
 import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.jupiter.api.Assertions.assertEquals
@@ -14,8 +15,10 @@ import org.koitharu.kotatsu.parsers.MangaLoaderContext
 import org.koitharu.kotatsu.parsers.SourceConfigMock
 import org.koitharu.kotatsu.parsers.bitmap.Bitmap
 import org.koitharu.kotatsu.parsers.model.Manga
+import org.koitharu.kotatsu.parsers.model.MangaChapter
 import org.koitharu.kotatsu.parsers.model.MangaListFilter
 import org.koitharu.kotatsu.parsers.model.MangaSource
+import org.koitharu.kotatsu.parsers.model.MangaParserSource
 import org.koitharu.kotatsu.parsers.model.MangaState
 import org.koitharu.kotatsu.parsers.model.SortOrder
 
@@ -56,11 +59,24 @@ internal class CosmicScansTest {
 			]}}
 	""".trimIndent()
 
+	// Real URLs returned by the live /readingPage/lookism-chapter-638-5 endpoint.
+	private val realPageUrls = listOf(
+		"https://cdncid.csmcscns.id/v1/manga/img/trap/0",
+		"https://cdncid.csmcscns.id/v1/manga/img/trap/1",
+		"https://cdncid.csmcscns.id/v1/manga/img/trap/2",
+	)
+
 	private val readingJson = """
 		{"success":true,"data":{"chapters":[
-			"https://cdn.example/img/0","https://cdn.example/img/1","https://cdn.example/img/2"
+			${realPageUrls.joinToString { "\"$it\"" }}
 		],"redirect_link":null}}
 	""".trimIndent()
+
+	// Smallest valid JPEG (1x1) used to stand in for a real chapter image on the mock client.
+	private val jpeg1x1 = byteArrayOf(
+		0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xE0.toByte(), 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46, 0x00, 0x01,
+		0x01, 0x01, 0x00, 0x48, 0x00, 0x48, 0x00, 0x00, 0xFF.toByte(), 0xD9.toByte(),
+	)
 
 	@Test
 	fun listsSearchesReadsDetailsAndPages() = runTest {
@@ -84,7 +100,7 @@ internal class CosmicScansTest {
 		assertEquals(setOf("Park Tae-jun"), listing.first().authors)
 		assertEquals(emptySet<String>(), listing[1].authors)
 		assertEquals(setOf("Action", "Drama"), listing.first().tags.map { it.title }.toSet())
-		// rating is stored as "9.7" and divided by 10 → 0.97 (tiny float imprecision accepted).
+		// rating is stored as "9.7" and divided by 10  0.97 (tiny float imprecision accepted).
 		assertEquals(0.969f, listing.first().rating, 0.001f)
 
 		// Page 2 asks for the cursor remembered from page 1.
@@ -106,13 +122,55 @@ internal class CosmicScansTest {
 		// Pages: plain url strings from `data.chapters`, handed over verbatim.
 		val pages = parser.getPages(chapters.last())
 		assertEquals(
-			listOf("https://cdn.example/img/0", "https://cdn.example/img/1", "https://cdn.example/img/2"),
+			realPageUrls,
 			pages.map { it.url },
 		)
 	}
 
+	/**
+	 * Verifies that every page URL returned by [getPages] really points at a downloadable
+	 * image (HTTP 200 with an image content type), using the same mock OkHttp client the
+	 * app routes chapter image requests through. This catches regressions where the parser
+	 * hands back malformed URLs the reader cannot load.
+	 */
+	@Test
+	fun pageUrlsAreDownloadableImages() = runTest {
+		val context = TestContext { url ->
+			val path = url.encodedPath
+			when {
+				path.startsWith("/v1/manga/img/") -> jpeg1x1
+				path.endsWith("/readingPage/lookism-chapter-638-5") -> readingJson
+				else -> "{}"
+			}
+		}
+		val parser = CosmicScans(context)
+
+		val chapter = MangaChapter(
+			id = 0L,
+			title = "Chapter 638.5",
+			number = 638.5f,
+			volume = 0,
+			url = "/chapter/lookism-chapter-638-5",
+			scanlator = null,
+			uploadDate = 0L,
+			branch = null,
+			source = MangaParserSource.COSMIC_SCANS,
+		)
+		val pages = parser.getPages(chapter)
+
+		assertEquals(realPageUrls.size, pages.size)
+		for (page in pages) {
+			val call = context.httpClient.newCall(Request.Builder().url(page.url).get().build())
+			val response = call.execute()
+			assertEquals(200, response.code, "page image ${page.url}")
+			val contentType = response.body?.contentType()?.toString().orEmpty()
+			assertEquals(true, contentType.startsWith("image/"), "page image ${page.url} content-type=$contentType")
+			response.close()
+		}
+	}
+
 	private class TestContext(
-		private val responder: (url: HttpUrl) -> String,
+		private val responder: (url: HttpUrl) -> Any?,
 	) : MangaLoaderContext() {
 
 		override val parsers: org.koitharu.kotatsu.parsers.ParsersBundle
@@ -123,12 +181,17 @@ internal class CosmicScansTest {
 		override val httpClient: OkHttpClient = OkHttpClient.Builder()
 			.addInterceptor { chain ->
 				val request = chain.request()
+				val body = when (val content = responder(request.url)) {
+					is String -> content.toResponseBody("application/json; charset=utf-8".toMediaType())
+					is ByteArray -> content.toResponseBody("image/jpeg".toMediaType())
+					else -> throw IllegalArgumentException("unexpected responder type: ${content?.let { it::class.simpleName }}")
+				}
 				Response.Builder()
 					.request(request)
 					.protocol(Protocol.HTTP_1_1)
 					.code(200)
 					.message("OK")
-					.body(responder(request.url).toResponseBody("application/json; charset=utf-8".toMediaType()))
+					.body(body)
 					.build()
 			}
 			.build()
