@@ -11,6 +11,9 @@ internal class Kiryuu(context: MangaLoaderContext) :
 	NatsuParser(context, MangaParserSource.KIRYUU, pageSize = 24) {
 
 	override val configKeyDomain = ConfigKey.Domain(
+        "v10.kiryuu.to",
+        "v9.kiryuu.to",
+        "v8.kiryuu.to",
 		"v7.kiryuu.to",
 		"v6.kiryuu.to",
 		"v5.kiryuu.to",
