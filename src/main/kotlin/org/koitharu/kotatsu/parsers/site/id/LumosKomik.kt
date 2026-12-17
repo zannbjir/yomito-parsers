@@ -30,7 +30,7 @@ import java.util.Locale
 internal class LumosKomik(context: MangaLoaderContext) :
     PagedMangaParser(context, MangaParserSource.LUMOSKOMIK, pageSize = 24) {
 
-    override val configKeyDomain = ConfigKey.Domain("03.lumosgg.com")
+    override val configKeyDomain = ConfigKey.Domain("01.lumosgg.top")
 
     override fun onCreateConfig(keys: MutableCollection<ConfigKey<*>>) {
         super.onCreateConfig(keys)
