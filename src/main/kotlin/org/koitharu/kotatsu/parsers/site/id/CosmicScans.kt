@@ -1,8 +1,12 @@
 package org.koitharu.kotatsu.parsers.site.id
 
-import okhttp3.HttpUrl
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.Interceptor
+import okhttp3.Response
 import org.json.JSONObject
+import org.json.JSONTokener
 import org.koitharu.kotatsu.parsers.MangaLoaderContext
 import org.koitharu.kotatsu.parsers.MangaSourceParser
 import org.koitharu.kotatsu.parsers.config.ConfigKey
@@ -35,7 +39,7 @@ import javax.crypto.spec.SecretKeySpec
 internal class CosmicScans(context: MangaLoaderContext) :
 	PagedMangaParser(context, MangaParserSource.COSMIC_SCANS, pageSize = 24) {
 
-	override val configKeyDomain = ConfigKey.Domain("02.cosmicscans.to", "04.cosmicscans.to", "03.cosmicscans.to")
+	override val configKeyDomain = ConfigKey.Domain("04.cosmicscans.to", "02.cosmicscans.to", "03.cosmicscans.to")
 
 	/** Public JSON API. Returns *placeholder* ("trap") page URLs for chapters. */
 	private val apiUrl = "https://cdncid.csmcscns.id/v1/manga"
@@ -241,72 +245,43 @@ internal class CosmicScans(context: MangaLoaderContext) :
 		)
 	}
 
-	// ------------------------------------------------------------------------
-	//  IMAGE PROTOCOL — replaces the old "just use the trap URL" code
-	// ------------------------------------------------------------------------
-	//
-	// IMPORTANT: the URLs that /readingPage returns in `data.chapters` are
-	// *decoys*. They are all of the form
-	//     https://cdncid.csmcscns.id/v1/manga/img/trap/<N>
-	// and every one of them answers with the SAME watermark JPEG (the
-	// `trapImageUrl` advertised by /img/config). The website never loads
-	// those URLs for the real pages — it builds a signed, time-limited URL
-	// per page through the protocol below (reverse-engineered from the
-	// site's bundled reader, chunks/DTep9hfp.js):
-	//
-	//   1. Generate an ephemeral ECDH P-256 keypair (-> `pub`,
-	//      base64url of the raw 65-byte point) AND an ECDSA P-256 keypair
-	//      (-> `dev`, base64url of the SPKI/X.509 public key).
-	//   2. POST /v1/manga/img/session
-	//         { turnstile_token, chapter_slug, pub, dev }
-	//      The server validates the Cloudflare Turnstile token, then seals
-	//      the per-chapter "axis" keys to the client's ECDH public key:
-	//         { sessionId, sealed: { pub, iv, ct }, v }
-	//   3. Open the session: ECDH -> 32 shared bytes -> HKDF-SHA256
-	//      (salt = sessionId, info = "cosmic-img-axis") -> AES-256-GCM key.
-	//      Decrypt sealed.ct (aad = sessionId, iv = sealed.iv) -> 64 bytes
-	//      = axisKeys[0] (32) || axisKeys[1] (32); if 66 bytes the trailing
-	//      two are pageCount (big-endian).
-	//   4. Per-page token (kt):
-	//        a = axisKeys[0], o = axisKeys[1]          (raw 32-byte values)
-	//        s = "$chapterSlug:$index:$timestampMs"
-	//        c = s XOR o                              (o repeats)
-	//        u = HMAC-SHA256(a, c)
-	//        token = "$sessionId.$b64url(u).$b64url(c)"
-	//        if v == 3: token += ".${b64url(ECDSA-SHA256(clientSignKey, c))}"
-	//                     (ECDSA in WebCrypto raw r||s form, 64 bytes)
-	//   5. Real image URL = https://cdncid.csmcscns.id/v1/manga/img/r/<token>
-	//                        (optionally ?w=<width> on narrow screens)
-	//
-	// The token embeds the current time, so it expires: it MUST be minted
-	// at load time, not in getPages(). Therefore getPages() returns
-	// MangaPage objects whose `url` carries the session + page index
-	// (encoded as a custom scheme), and getPageUrl() mints a fresh token
-	// per request. Kotatsu calls getPageUrl() right before loading each
-	// image, which is exactly when we want to mint it.
-	//
-	// THE TURNSTILE BLOCKER
-	// ---------------------
-	// Step 2 strictly requires a Cloudflare Turnstile token for site key
-	// 0x4AAAAAAFrnsF7VWVgNrK9k. Such a token can only be issued for an
-	// allow-listed origin (the CosmicScans site) inside a real browser;
-	// headless automation is detected and the widget loops forever. So the
-	// token cannot be produced by plain HTTP. Kotatsu's MangaLoaderContext
-	// exposes evaluateJs(baseUrl, script) which, in the real app, runs the
-	// script inside an actual WebView on the site origin — the user solves
-	// the Turnstile once and we read the token back. obtainTurnstileToken()
-	// below does exactly that. If evaluateJs is unavailable or the token
-	// cannot be obtained, opening the chapter fails with a clear error
-	// rather than silently returning the watermark images.
-	// ------------------------------------------------------------------------
+	// /readingPage exposes trap URLs. Real images require an image session.
+	// The signed index is NOT the page number: v2 inserts trap slots and v3
+	// additionally shuffles pages. Follow the reader's inverse permutation.
+	// Turnstile may require interaction that a detached WebView cannot provide;
+	// in that case report an error instead of returning watermark images.
 
 	/** Tiny header added to a page's `url` so getPageUrl() recognises it. */
 	private val pageUrlScheme = "cosmic://page?"
 
-	/** Cached open image sessions, keyed by chapter slug. The session itself
-	 *  is server-side and lives long enough to read a chapter; we only
-	 *  re-mint the per-page token (which is the time-limited part). */
+	/** Sessions are rejected and recreated on the next attempt if an image gets 403. */
 	private val sessions = ConcurrentHashMap<String, ImageSession>()
+	private val sessionMutex = Mutex()
+
+	// Signed images may be rejected if the network/client context changes.
+	// Reader requests use OkHttp, possibly through another parser instance, so
+	// preserve the WebView headers by session ID for signed image URLs only.
+	// This cannot make a separate image proxy share the WebView's network.
+	override fun intercept(chain: Interceptor.Chain): Response {
+		val request = chain.request()
+		val url = request.url
+		if (url.host != "cdncid.csmcscns.id" || !url.encodedPath.startsWith("/v1/manga/img/r/")) {
+			return chain.proceed(request)
+		}
+		val sessionId = url.pathSegments.lastOrNull()?.substringBefore('.')
+		val headers = sessionId?.let { IMAGE_SESSION_HEADERS[it] }
+		val adjusted = if (headers != null) request.newBuilder()
+			.header("User-Agent", headers.userAgent)
+			.header("Referer", "${headers.origin}/")
+			.build() else request
+		val response = chain.proceed(adjusted)
+		if (response.code == 403 && sessionId != null && headers != null) {
+			REJECTED_IMAGE_SESSIONS.add(sessionId)
+		}
+		return response
+	}
+
+	private data class ReaderHeaders(val userAgent: String, val origin: String)
 
 	private data class ImageSession(
 		val sessionId: String,
@@ -320,9 +295,8 @@ internal class CosmicScans(context: MangaLoaderContext) :
 	override suspend fun getPages(chapter: MangaChapter): List<MangaPage> {
 		val slug = chapter.url.removeSuffix("/").substringAfterLast('/')
 
-		// `readingPage` still tells us the real page count and whether the
-		// chapter redirects elsewhere — its `chapters` array length is the
-		// only trustworthy signal (the URLs it holds are the trap decoys).
+		// The URLs are decoys and their count is only a fallback. The sealed
+		// session page count, when present, is authoritative (it can differ).
 		val reading = webClient.httpGet("$apiUrl/readingPage/$slug", apiHeaders).parseJson()
 			.optJSONObject("data") ?: return emptyList()
 		if (reading.getStringOrNull("redirect_link") != null) {
@@ -331,9 +305,8 @@ internal class CosmicScans(context: MangaLoaderContext) :
 		val fallbackPageCount = reading.optJSONArray("chapters")?.length() ?: 0
 
 		// Establish (or reuse) the signed image session for this chapter.
-		val session = sessions[slug] ?: establishSession(slug, fallbackPageCount).also {
-			sessions[slug] = it
-		}
+		if (fallbackPageCount == 0) return emptyList()
+		val session = getOrCreateSession(slug, fallbackPageCount)
 
 		// Each page url carries everything getPageUrl() needs to mint a fresh
 		// signed token at load time: the chapter slug and the page index.
@@ -355,16 +328,20 @@ internal class CosmicScans(context: MangaLoaderContext) :
 		}
 		val slug = args["slug"] ?: error("missing slug in page url")
 		val index = args["index"]?.toIntOrNull() ?: error("missing index in page url")
-		val session = sessions[slug] ?: error("image session expired; reopen the chapter")
+		// A cached MangaPage can outlive its parser instance; recreate the session
+		// in that case instead of failing solely because the in-memory map is empty.
+		val session = getOrCreateSession(slug, null)
+		require(index in 0 until session.pageCount) { "Invalid CosmicScans page index" }
+		val wireIndex = imageIndex(session.axisKey0, session.protocolV, session.pageCount, index)
 
 		val now = System.currentTimeMillis()
-		val s = "$slug:$index:$now".toByteArray(Charsets.UTF_8)
+		val s = "$slug:$wireIndex:$now".toByteArray(Charsets.UTF_8)
 		val c = xorRepeating(s, session.axisKey1)
 		val u = Mac.getInstance("HmacSHA256").apply {
 			init(SecretKeySpec(session.axisKey0, "HmacSHA256"))
 		}.doFinal(c)
 		var token = "${session.sessionId}.${b64url(u)}.${b64url(c)}"
-		if (session.protocolV >= 3 && session.signKey != null) {
+		if (session.protocolV == 3 && session.signKey != null) {
 			val derSig = Signature.getInstance("SHA256withECDSA").apply {
 				initSign(session.signKey)
 				update(c)
@@ -372,6 +349,59 @@ internal class CosmicScans(context: MangaLoaderContext) :
 			token += ".${b64url(derToRawP256(derSig))}"
 		}
 		return "$apiUrl/img/r/$token"
+	}
+
+	private suspend fun getOrCreateSession(slug: String, fallback: Int?): ImageSession = sessionMutex.withLock {
+		sessions[slug]?.let { session ->
+			if (session.sessionId !in REJECTED_IMAGE_SESSIONS) return@withLock session
+			sessions.remove(slug, session)
+			IMAGE_SESSION_HEADERS.remove(session.sessionId)
+			REJECTED_IMAGE_SESSIONS.remove(session.sessionId)
+		}
+		val count = fallback ?: run {
+			val data = webClient.httpGet("$apiUrl/readingPage/$slug", apiHeaders).parseJson()
+				.optJSONObject("data") ?: error("CosmicScans: chapter data unavailable")
+			if (data.getStringOrNull("redirect_link") != null) error("CosmicScans: chapter redirects elsewhere")
+			data.optJSONArray("chapters")?.length() ?: 0
+		}
+		require(count > 0) { "CosmicScans: chapter has no pages" }
+		establishSession(slug, count).also { sessions[slug] = it }
+	}
+
+	/** Port of the site's reader: HMAC-derived shuffle and inserted trap slots. */
+	private fun imageIndex(key: ByteArray, version: Int, count: Int, page: Int): Int {
+		require(count in 1..65535 && page in 0 until count)
+		val mac = Mac.getInstance("HmacSHA256").apply { init(SecretKeySpec(key, "HmacSHA256")) }
+		fun hmac(message: String) = mac.doFinal(message.toByteArray(Charsets.UTF_8))
+		var index = page
+		if (version == 3) {
+			val random = ByteArray(count * 2)
+			var offset = 0
+			var block = 0
+			while (offset < random.size) {
+				val bytes = hmac("shuf|${block++}")
+				val size = minOf(bytes.size, random.size - offset)
+				System.arraycopy(bytes, 0, random, offset, size)
+				offset += size
+			}
+			val permutation = IntArray(count) { it }
+			for (i in count - 1 downTo 1) {
+				val value = ((random[2 * i].toInt() and 0xff) shl 8) or (random[2 * i + 1].toInt() and 0xff)
+				val j = value % (i + 1)
+				val tmp = permutation[i]; permutation[i] = permutation[j]; permutation[j] = tmp
+			}
+			index = permutation.indexOf(page) // inverse permutation, as in the site reader
+		}
+		if (version >= 2 && count >= 3) {
+			val bytes = hmac("trap")
+			val numberOfTraps = 1 + ((bytes[0].toInt() and 0xff) % 2)
+			val traps = (0 until numberOfTraps).map { i ->
+				val value = ((bytes[1 + 2 * i].toInt() and 0xff) shl 8) or (bytes[2 + 2 * i].toInt() and 0xff)
+				1 + value % (count - 1)
+			}.distinct().sorted()
+			for (trap in traps) if (trap <= index) index++
+		}
+		return index
 	}
 
 	/** Drive the full handshake for one chapter and store the result. */
@@ -382,44 +412,34 @@ internal class CosmicScans(context: MangaLoaderContext) :
 		val pub = b64url(ecdhPair.public.encodedRawPoint())
 		val dev = b64url(ecdsaPair.public.encoded) // X.509/SPKI DER
 
-		// 2) POST /img/session — needs a Cloudflare Turnstile token.
-		val turnstileToken = obtainTurnstileToken()
-		val body = JSONObject().apply {
-			put("turnstile_token", turnstileToken)
-			put("chapter_slug", slug)
-			put("pub", pub)
-			put("dev", dev)
-		}
-		val resp = webClient.httpPost(
-			"$apiUrl/img/session".toHttpUrl(),
-			body,
-			apiHeaders,
-		).parseJson()
-		if (!resp.optBoolean("success", false)) {
-			throw Exception("CosmicScans image session failed: ${resp.optString("message")}")
-		}
-		val data = resp.optJSONObject("data") ?: error("session: missing data")
+		// Keep verification and session POST in the SAME WebView. The resulting
+		// session may depend on browser/network context; avoid splitting the
+		// token and session requests across different clients.
+		val result = createSessionInWebView(slug, pub, dev)
+		val data = result.data
+
 		val sessionId = data.getString("sessionId")
 		val protocolV = data.optInt("v", 1)
+		require(protocolV in 1..3) { "CosmicScans: unsupported image protocol v$protocolV" }
 
 		// 3) open the session -> axis keys (+ optional pageCount)
 		val (axis0, axis1, pageCount) = openSession(data, ecdhPair.private)
+		IMAGE_SESSION_HEADERS[sessionId] = result.headers
 
 		return ImageSession(
 			sessionId = sessionId,
 			axisKey0 = axis0,
 			axisKey1 = axis1,
 			protocolV = protocolV,
-			signKey = if (protocolV >= 3) ecdsaPair.private else null,
-			pageCount = pageCount ?: fallbackPageCount,
+			signKey = if (protocolV == 3) ecdsaPair.private else null,
+			pageCount = (pageCount ?: fallbackPageCount).also { require(it in 1..65535) { "Invalid page count: $it" } },
 		)
 	}
 
 	/**
 	 * Decrypt the sealed axis keys. Returns (axisKey0, axisKey1, pageCount?).
 	 * In older protocol versions the server returns `axisKeys` in the clear
-	 * (two hex strings); in v>=2 they are AES-GCM sealed to the client ECDH
-	 * key as described in the protocol note above.
+	 * (two hex strings); sealed keys use ECDH, HKDF-SHA256, and AES-GCM.
 	 */
 	private fun openSession(data: JSONObject, ecdhPrivate: java.security.PrivateKey): Triple<ByteArray, ByteArray, Int?> {
 		val sessionId = data.getString("sessionId")
@@ -429,6 +449,7 @@ internal class CosmicScans(context: MangaLoaderContext) :
 			val ak = data.optJSONArray("axisKeys") ?: error("session: no sealed keys and no axisKeys")
 			val a0 = hexDecode(ak.getString(0))
 			val a1 = hexDecode(ak.getString(1))
+			require(a0.size == 32 && a1.size == 32) { "Invalid axis keys" }
 			val pc = data.optInt("pageCount", -1).takeIf { it >= 0 }
 			return Triple(a0, a1, pc)
 		}
@@ -452,57 +473,98 @@ internal class CosmicScans(context: MangaLoaderContext) :
 		require(plain.size == 64 || plain.size == 66) { "unexpected axis key length ${plain.size}" }
 		val a0 = plain.copyOfRange(0, 32)
 		val a1 = plain.copyOfRange(32, 64)
-		val pc = if (plain.size == 66) (plain[64].toInt() and 0xff shl 8) or (plain[65].toInt() and 0xff) else null
+		val pc = if (plain.size == 66) ((plain[64].toInt() and 0xff) shl 8) or (plain[65].toInt() and 0xff) else null
 		return Triple(a0, a1, pc)
 	}
 
+	private data class WebViewSession(val data: JSONObject, val headers: ReaderHeaders)
+
 	/**
-	 * Obtain a Cloudflare Turnstile token for site key
-	 * 0x4AAAAAAFrnsF7VWVgNrK9k on the CosmicScans origin. The token can only
-	 * be minted by the real Turnstile widget running on an allow-listed
-	 * origin, so we ask the host WebView (via MangaLoaderContext.evaluateJs)
-	 * to render it on a CosmicScans page and return the callback value.
-	 *
-	 * If the host does not provide a capable WebView (evaluateJs unavailable
-	 * or no DOM/crypto.subtle), this throws — opening the chapter fails with
-	 * a clear message instead of silently serving the watermark images.
+	 * The host polls evaluateJavascript, which does not await Promises. Start a
+	 * single widget and POST in its callback; return null until the result is
+	 * available. The WebView may be detached and cannot guarantee interactive
+	 * Turnstile challenges will succeed on every device.
 	 */
-	private suspend fun obtainTurnstileToken(): String {
-		// The script renders an explicit Turnstile widget on the page and
-		// resolves the Promise with the token the widget hands back. It runs
-		// in the CosmicScans origin so the site key is accepted.
-		val siteKey = fetchTurnstileSiteKey()
+	private suspend fun createSessionInWebView(slug: String, pub: String, dev: String): WebViewSession {
+		val cData = JSONObject.quote(slug.replace(Regex("[^A-Za-z0-9_-]"), "_").take(255))
+		val siteKey = JSONObject.quote(fetchTurnstileSiteKey())
+		val endpoint = JSONObject.quote("$apiUrl/img/session")
+		val payload = JSONObject().put("chapter_slug", slug).put("pub", pub).put("dev", dev)
+		// These mirrors currently redirect to 04; open their observed target
+		// directly because the host WebView may block cross-host redirects.
+		val webDomain = when (domain.lowercase(Locale.ROOT)) {
+			"02.cosmicscans.to", "03.cosmicscans.to" -> "04.cosmicscans.to"
+			else -> domain
+		}
+		val expectedHost = JSONObject.quote(webDomain)
+		val stateKey = JSONObject.quote("__cosmicParserSession_" + java.util.UUID.randomUUID())
 		val script = """
-			(async () => {
-				if (typeof turnstile === 'undefined') {
-					await new Promise((res, rej) => {
-						const s = document.createElement('script');
-						s.src = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
-						s.async = true; s.onload = res; s.onerror = () => rej('turnstile-load-failed');
-						document.head.appendChild(s);
-					});
-				}
-				return await new Promise((resolve, reject) => {
-					const holder = document.createElement('div');
-					holder.style.position = 'fixed';
-					holder.style.top = '10px'; holder.style.left = '10px';
-					holder.style.zIndex = '2147483647';
-					document.body.appendChild(holder);
-					const t = window.turnstile.render(holder, {
-						sitekey: '$siteKey',
-						theme: 'light',
-						callback: resolve,
-						'error-callback': () => reject('turnstile-error'),
-						'expired-callback': () => reject('turnstile-expired'),
-						'timeout-callback': () => reject('turnstile-timeout'),
-					});
-					setTimeout(() => { try { window.turnstile.remove(t); } catch (e) {} reject('turnstile-timeout'); }, 60000);
-				});
+			(() => {
+			  if (!document.body || !document.head || location.hostname !== $expectedHost) return null;
+			  let state = window[$stateKey];
+			  if (!state) {
+			    state = window[$stateKey] = { result: null };
+			    const fail = msg => { if (!state.result) state.result = 'ERR:' + msg; };
+			    const render = () => {
+			      try {
+			        const holder = document.createElement('div');
+			        holder.style.cssText = 'position:fixed;top:10px;left:10px;z-index:2147483647';
+			        document.body.appendChild(holder);
+			        window.turnstile.render(holder, {
+			          sitekey: $siteKey,
+			          cData: $cData,
+			          callback: token => {
+			            const body = $payload;
+			            body.turnstile_token = token;
+			            fetch($endpoint, {
+			              method: 'POST', headers: { 'Content-Type': 'application/json' },
+			              body: JSON.stringify(body)
+			            }).then(async response => {
+			              const text = await response.text();
+			              state.result = 'OK:' + JSON.stringify({
+			                status: response.status, body: text,
+			                userAgent: navigator.userAgent, origin: location.origin
+			              });
+			            }).catch(error => fail('Image session request failed: ' + String(error)));
+			          },
+			          'error-callback': () => fail('Turnstile verification failed'),
+			          'expired-callback': () => fail('Turnstile token expired'),
+			          'timeout-callback': () => fail('Turnstile timed out')
+			        });
+			      } catch (e) { fail(String(e)); }
+			    };
+			    if (window.turnstile && window.turnstile.render) render();
+			    else {
+			      const script = document.createElement('script');
+			      script.src = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
+			      script.onload = render;
+			      script.onerror = () => fail('Turnstile script failed to load');
+			      document.head.appendChild(script);
+			    }
+			  }
+			  return state.result;
 			})()
 		""".trimIndent()
-		val token = context.evaluateJs("https://$domain/", script, 60_000L)
-			?: throw Exception("CosmicScans requires a Cloudflare Turnstile token that can only be obtained in a browser. Open the source in WebView once to solve it.")
-		return token.trim().trim('"')
+		val raw = context.evaluateJs("https://$webDomain/", script, 65_000L)
+			?: error("CosmicScans: Turnstile tidak selesai di WebView; verifikasi interaktif mungkin diperlukan")
+		val result = (runCatching { JSONTokener(raw).nextValue() }.getOrNull() as? String) ?: raw
+		if (result.startsWith("ERR:")) error("CosmicScans: ${result.removePrefix("ERR:")}")
+		require(result.startsWith("OK:")) { "CosmicScans: respons WebView tidak valid" }
+		val envelope = JSONObject(result.removePrefix("OK:"))
+		val response = runCatching { JSONObject(envelope.getString("body")) }.getOrNull()
+		val status = envelope.getInt("status")
+		if (status !in 200..299 || response == null || !response.optBoolean("success", false)) {
+			val message = response?.optString("message")?.takeIf { it.isNotBlank() }
+				?: "respons server tidak valid atau akses ditolak"
+			error("CosmicScans sesi gambar HTTP $status: $message")
+		}
+		val userAgent = envelope.getString("userAgent").trim()
+		val origin = envelope.getString("origin").trim()
+		require(userAgent.isNotEmpty() && origin.startsWith("https://")) { "CosmicScans: identitas WebView tidak valid" }
+		return WebViewSession(
+			response.optJSONObject("data") ?: error("CosmicScans: data sesi gambar kosong"),
+			ReaderHeaders(userAgent, origin),
+		)
 	}
 
 	@Volatile
@@ -535,7 +597,10 @@ internal class CosmicScans(context: MangaLoaderContext) :
 	private fun hexDecode(s: String): ByteArray {
 		require(s.length % 2 == 0)
 		return ByteArray(s.length / 2) { i ->
-			((Character.digit(s[i * 2], 16) shl 4) or Character.digit(s[i * 2 + 1], 16)).toByte()
+			val hi = Character.digit(s[i * 2], 16)
+			val lo = Character.digit(s[i * 2 + 1], 16)
+			require(hi >= 0 && lo >= 0) { "Invalid hex" }
+			((hi shl 4) or lo).toByte()
 		}
 	}
 
@@ -628,6 +693,8 @@ internal class CosmicScans(context: MangaLoaderContext) :
 	}
 
 	private companion object {
+		private val IMAGE_SESSION_HEADERS = ConcurrentHashMap<String, ReaderHeaders>()
+		private val REJECTED_IMAGE_SESSIONS = ConcurrentHashMap.newKeySet<String>()
 		private const val MAX_FILTERED_REQUESTS = 5
 
 		/** Leading value of a chapter label such as "530.5 HBD". */
