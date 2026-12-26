@@ -42,6 +42,7 @@ internal class CgBum(context: MangaLoaderContext) :
 
 	override fun getRequestHeaders(): Headers = Headers.Builder()
 		.add("User-Agent", config[userAgentKey])
+		.add("Origin", "https://$domain")
 		.add("Referer", "https://$domain/")
 		.build()
 

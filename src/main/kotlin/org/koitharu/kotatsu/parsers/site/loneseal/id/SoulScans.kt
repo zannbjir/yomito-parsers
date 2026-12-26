@@ -8,7 +8,7 @@ import org.koitharu.kotatsu.parsers.site.loneseal.LoneSealParser
 
 @MangaSourceParser("SOULSCANS", "SoulScans", "id")
 internal class SoulScans(context: MangaLoaderContext) :
-	LoneSealParser(context, MangaParserSource.SOULSCANS, "v1.soulscans.asia") {
+	LoneSealParser(context, MangaParserSource.SOULSCANS, "s2.soulscans.fit") {
 
 	override fun normalizeImageUrl(url: String): String {
 		val parsed = url.toHttpUrlOrNull()
