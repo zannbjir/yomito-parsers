@@ -37,13 +37,13 @@ internal class Komiku(context: MangaLoaderContext) :
 
     private val apiDomain = "api.komiku.org"
     override val datePattern = "dd/MM/yyyy"
-    override val selectPage = "#Baca_Komik img"
+    override val selectPage = "img.relative.block.h-auto.w-full"
     override val selectTestScript = "script:containsData(thisIsNeverFound)"
     override val listUrl = "/manga/"
     override val selectMangaList = "div.bge"
     override val selectMangaListImg = "div.bgei img"
     override val selectMangaListTitle = "div.kan h3"
-    override val selectChapter = "#Daftar_Chapter tr:has(td.judulseries)"
+    override val selectChapter = "ol.divide-y.divide-border li.chapter-row a"
     override val detailsDescriptionSelector = "#Sinopsis > p"
 
     override val filterCapabilities: MangaListFilterCapabilities
@@ -155,9 +155,10 @@ internal class Komiku(context: MangaLoaderContext) :
         val docs = webClient.httpGet(manga.url.toAbsoluteUrl(domain)).parseHtml()
         val dateFormat = SimpleDateFormat(datePattern, sourceLocale)
         val chapters = docs.select(selectChapter).mapChapters(reversed = true) { index, element ->
-            val a = element.selectFirst("td.judulseries a") ?: return@mapChapters null
+            val a = element.selectFirst("a") ?: element
             val url = a.attrAsRelativeUrl("href")
-            val dateText = element.selectFirst("td.tanggalseries")?.text()
+            val dateText = a.selectFirst("time")?.text()
+                ?: a.selectFirst("time")?.attr("datetime")
             MangaChapter(
                 id = generateUid(url),
                 title = a.selectFirst("span")?.text() ?: a.text(),

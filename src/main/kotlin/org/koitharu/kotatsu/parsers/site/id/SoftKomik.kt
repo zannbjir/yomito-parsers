@@ -226,12 +226,7 @@ internal class Softkomik(context: MangaLoaderContext) :
 
 	private suspend fun fetchChapterList(slug: String): List<MangaChapter> {
 		val url = "$API_URL/komik/$slug/chapter?limit=9999999"
-		val json = executeApiJsonGet(
-			url = url,
-			sessionEndpoint = SESSION_LIST_ENDPOINT,
-			webViewUrl = "https://$domain/$slug",
-			referer = "https://$domain/$slug",
-		)
+		val json = webClient.httpGet(url).parseJson()
 		val chapterArray = json.optJSONArray("chapter") ?: return emptyList()
 
 		val seenIds = HashSet<Long>(chapterArray.length())
