@@ -13,7 +13,7 @@ import java.util.*
 internal class Hwago(context: MangaLoaderContext) :
     PagedMangaParser(context, MangaParserSource.HWAGO, pageSize = 24) {
 
-    override val configKeyDomain = ConfigKey.Domain("02.hwago.xyz")
+    override val configKeyDomain = ConfigKey.Domain("01.hwago.com")
 
     override fun onCreateConfig(keys: MutableCollection<ConfigKey<*>>) {
         super.onCreateConfig(keys)

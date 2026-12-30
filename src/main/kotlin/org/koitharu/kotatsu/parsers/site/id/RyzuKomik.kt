@@ -17,7 +17,11 @@ import java.util.*
 internal class Ryzukomik(context: MangaLoaderContext) :
 	PagedMangaParser(context, MangaParserSource.RYZUKOMIK, pageSize = 50) {
 
-	override val configKeyDomain = ConfigKey.Domain("baca.ryzukomik.space")
+	// baca.ryzukomik.space = landing only; API ada di v3 / v1
+	override val configKeyDomain = ConfigKey.Domain(
+		"v3.ryzukomik.space",
+		"v1.ryzukomik.space",
+	)
 
 	private val browsePath = "/ki-browse"
 
@@ -40,15 +44,25 @@ internal class Ryzukomik(context: MangaLoaderContext) :
 	)
 
 	override suspend fun getFilterOptions() = MangaListFilterOptions(
-		availableTags = genres.map { MangaTag(it.replace('-', ' ').replaceFirstChar { char -> char.uppercase() }, it, source) }.toSet(),
+		availableTags = genres.map {
+			MangaTag(
+				title = it.replace('-', ' ').replaceFirstChar { c -> c.uppercase() },
+				key = it,
+				source = source,
+			)
+		}.toSet(),
 		availableStates = EnumSet.of(MangaState.ONGOING, MangaState.FINISHED),
 	)
 
 	override suspend fun getListPage(page: Int, order: SortOrder, filter: MangaListFilter): List<Manga> {
 		val url = buildString {
 			append("https://$domain$browsePath?ajax=1&page=").append(page)
-			filter.query?.trim()?.takeIf { it.isNotBlank() }?.let { append("&title=").append(it.urlEncoded()) }
-			filter.tags.firstOrNull()?.key?.takeIf { it.isNotBlank() }?.let { append("&genre=").append(it.urlEncoded()) }
+			filter.query?.trim()?.takeIf { it.isNotBlank() }?.let {
+				append("&title=").append(it.urlEncoded())
+			}
+			filter.tags.firstOrNull()?.key?.takeIf { it.isNotBlank() }?.let {
+				append("&genre=").append(it.urlEncoded())
+			}
 		}
 		val json = webClient.httpGet(url).parseJson()
 		return parseBrowseItems(json.optJSONArray("dt"))
@@ -57,12 +71,12 @@ internal class Ryzukomik(context: MangaLoaderContext) :
 	override suspend fun getDetails(manga: Manga): Manga {
 		val doc = webClient.httpGet(manga.url.toAbsoluteUrl(domain)).parseHtml()
 		val title = doc.selectFirst("main h1")?.text()?.trim().takeIf { !it.isNullOrBlank() } ?: manga.title
-		val cover = doc.selectFirst("main article aside img")?.attr("src")?.trim().takeIf { !it.isNullOrBlank() }
-			?: manga.coverUrl
+		val cover = doc.selectFirst("main article aside img")?.attr("src")?.trim()
+			?.takeIf { it.isNotBlank() } ?: manga.coverUrl
 		val metadata = doc.select("main .space-y-2 > div.flex.justify-between")
 		val author = metadataValue(metadata, "Pengarang") ?: metadataValue(metadata, "Author")
 		val state = parseState(metadataValue(metadata, "Status"))
-		val altTitle = doc.selectFirst("main article h1 + p")?.text()?.trim().takeIf { !it.isNullOrBlank() }
+		val altTitle = doc.selectFirst("main article h1 + p")?.text()?.trim()?.takeIf { it.isNotBlank() }
 		val tags = doc.select("a[href*='ki-browse?genre=']").mapNotNull { tag ->
 			val name = tag.text().trim()
 			val key = tag.attr("href").substringAfter("genre=").substringBefore('&').trim()
@@ -84,16 +98,15 @@ internal class Ryzukomik(context: MangaLoaderContext) :
 
 	override suspend fun getPages(chapter: MangaChapter): List<MangaPage> {
 		val doc = webClient.httpGet(chapter.url.toAbsoluteUrl(domain)).parseHtml()
-		val script = doc.select("script").firstOrNull { it.data().contains("originalImages") }?.data() ?: return emptyList()
+		val script = doc.select("script").firstOrNull { it.data().contains("originalImages") }?.data()
+			?: return emptyList()
 		val raw = Regex("const originalImages\\s*=\\s*(\\[.*?])", RegexOption.DOT_MATCHES_ALL)
 			.find(script)?.groupValues?.getOrNull(1) ?: return emptyList()
 		val images = runCatching { JSONArray(raw.replace("\\/", "/")) }.getOrNull() ?: return emptyList()
 		return (0 until images.length()).mapNotNull { index ->
 			val url = images.optString(index, "").trim()
-			if (url.isBlank()) {
-				null
-			} else {
-				// The reader itself uses DuckDuckGo because the image origins reject direct requests.
+			if (url.isBlank()) null
+			else {
 				val pageUrl = if (url.startsWith("https://proxy.duckduckgo.com/iu/?u=")) {
 					url
 				} else {
@@ -128,7 +141,8 @@ internal class Ryzukomik(context: MangaLoaderContext) :
 		}
 	}
 
-	private fun parseChapterList(doc: Document): List<MangaChapter> = doc.select("a.chapter-item").mapNotNull { link ->
+	private fun parseChapterList(doc: Document): List<MangaChapter> =
+		doc.select("a.chapter-item").mapNotNull { link ->
 			val href = link.attr("href").trim()
 			val numberText = link.selectFirst("span:not(.ch-title)")?.text()?.trim()
 				?: Regex("(?i)chapter\\s+([\\d.]+)").find(link.text())?.groupValues?.getOrNull(1)
@@ -147,9 +161,10 @@ internal class Ryzukomik(context: MangaLoaderContext) :
 			)
 		}.sortedBy { it.number }
 
-	private fun metadataValue(elements: List<org.jsoup.nodes.Element>, label: String): String? = elements
-		.firstOrNull { it.selectFirst("span")?.text()?.trim().equals(label, ignoreCase = true) }
-		?.select("span")?.lastOrNull()?.text()?.trim()?.takeIf { it.isNotBlank() }
+	private fun metadataValue(elements: List<org.jsoup.nodes.Element>, label: String): String? =
+		elements
+			.firstOrNull { it.selectFirst("span")?.text()?.trim().equals(label, ignoreCase = true) }
+			?.select("span")?.lastOrNull()?.text()?.trim()?.takeIf { it.isNotBlank() }
 
 	private fun parseState(value: String?): MangaState? = when (value?.lowercase(Locale.ROOT)) {
 		"ongoing", "berjalan" -> MangaState.ONGOING
